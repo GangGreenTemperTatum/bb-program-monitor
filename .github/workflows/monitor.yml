@@ -1,0 +1,60 @@
+name: h1-program-monitor
+
+# Serverless HackerOne public-program monitor.
+# Hourly check of bbscope.com for newly listed H1 programs; posts new ones to
+# Discord. Runs on GitHub-hosted runners (public repo = unlimited free minutes).
+#
+# Actions are pinned to full-length commit SHAs (org/supply-chain policy).
+# Required repo secret: DISCORD_H1_MONITOR_WEBHOOK_URL
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Seed/diff only, do not post to Discord"
+        type: boolean
+        default: false
+
+concurrency:
+  group: h1-program-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Restore monitor state
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.h1-monitor
+          key: h1-monitor-state-${{ github.run_id }}
+          restore-keys: |
+            h1-monitor-state-
+
+      - name: Run monitor (single check)
+        env:
+          DISCORD_H1_MONITOR_WEBHOOK_URL: ${{ secrets.DISCORD_H1_MONITOR_WEBHOOK_URL }}
+        run: |
+          DRY="${{ inputs.dry_run && '--dry-run' || '' }}"
+          # Webhook only required for live posting; dry-run validates fetch/diff.
+          if [ -z "$DRY" ] && [ -z "$DISCORD_H1_MONITOR_WEBHOOK_URL" ]; then
+            echo "::error::DISCORD_H1_MONITOR_WEBHOOK_URL secret is not set. Add it in Settings -> Secrets and variables -> Actions, or run with dry_run=true." >&2
+            exit 1
+          fi
+          python3 h1-program-monitor.py $DRY --verbose
+
+      - name: Save monitor state
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.h1-monitor
+          key: h1-monitor-state-${{ github.run_id }}
