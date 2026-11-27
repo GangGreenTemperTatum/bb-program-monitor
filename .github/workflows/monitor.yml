@@ -1,25 +1,29 @@
-name: h1-program-monitor
+name: program-monitor
 
-# Serverless HackerOne public-program monitor.
-# Hourly check of bbscope.com for newly listed H1 programs; posts new ones to
-# Discord. Runs on GitHub-hosted runners (public repo = unlimited free minutes).
+# Serverless multi-platform bug-bounty program monitor.
+# Hourly, per platform (HackerOne / Bugcrowd / Intigriti / YesWeHack), it checks
+# bbscope.com for newly listed public programs and posts new ones to a
+# PER-PLATFORM Discord webhook. Runs on GitHub-hosted runners (public repo =
+# unlimited free minutes). Actions pinned to full-length commit SHAs.
 #
-# Actions are pinned to full-length commit SHAs (org/supply-chain policy).
-# Required repo secret: DISCORD_H1_MONITOR_WEBHOOK_URL
+# One repo secret per platform you want to enable (absent = that platform is
+# tracked silently but not posted, and never fails the run):
+#   DISCORD_H1_MONITOR_WEBHOOK_URL    (HackerOne)
+#   DISCORD_BC_MONITOR_WEBHOOK_URL    (Bugcrowd)
+#   DISCORD_IT_MONITOR_WEBHOOK_URL    (Intigriti)
+#   DISCORD_YWH_MONITOR_WEBHOOK_URL   (YesWeHack)
 
 on:
   schedule:
     - cron: "0 * * * *"
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       dry_run:
         description: "Seed/diff only, do not post to Discord"
         type: boolean
         default: false
-
-concurrency:
-  group: h1-program-monitor
-  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -28,33 +32,38 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [h1, bc, it, ywh]
+    concurrency:
+      group: program-monitor-${{ matrix.platform }}
+      cancel-in-progress: false
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Restore monitor state
+      - name: Restore ${{ matrix.platform }} state
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: ~/.h1-monitor
-          key: h1-monitor-state-${{ github.run_id }}
+          path: ~/.program-monitor/${{ matrix.platform }}
+          key: monitor-${{ matrix.platform }}-${{ github.run_id }}
           restore-keys: |
-            h1-monitor-state-
+            monitor-${{ matrix.platform }}-
 
-      - name: Run monitor (single check)
+      - name: Run monitor (${{ matrix.platform }})
         env:
           DISCORD_H1_MONITOR_WEBHOOK_URL: ${{ secrets.DISCORD_H1_MONITOR_WEBHOOK_URL }}
+          DISCORD_BC_MONITOR_WEBHOOK_URL: ${{ secrets.DISCORD_BC_MONITOR_WEBHOOK_URL }}
+          DISCORD_IT_MONITOR_WEBHOOK_URL: ${{ secrets.DISCORD_IT_MONITOR_WEBHOOK_URL }}
+          DISCORD_YWH_MONITOR_WEBHOOK_URL: ${{ secrets.DISCORD_YWH_MONITOR_WEBHOOK_URL }}
         run: |
           DRY="${{ inputs.dry_run && '--dry-run' || '' }}"
-          # Webhook only required for live posting; dry-run validates fetch/diff.
-          if [ -z "$DRY" ] && [ -z "$DISCORD_H1_MONITOR_WEBHOOK_URL" ]; then
-            echo "::error::DISCORD_H1_MONITOR_WEBHOOK_URL secret is not set. Add it in Settings -> Secrets and variables -> Actions, or run with dry_run=true." >&2
-            exit 1
-          fi
-          python3 h1-program-monitor.py $DRY --verbose
+          python3 program-monitor.py --platform "${{ matrix.platform }}" $DRY --verbose
 
-      - name: Save monitor state
+      - name: Save ${{ matrix.platform }} state
         if: always()
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: ~/.h1-monitor
-          key: h1-monitor-state-${{ github.run_id }}
+          path: ~/.program-monitor/${{ matrix.platform }}
+          key: monitor-${{ matrix.platform }}-${{ github.run_id }}

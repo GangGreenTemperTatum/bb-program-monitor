@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
-"""Monitor HackerOne public directory for new programs and send Discord notifications.
+"""Monitor bug-bounty platforms for new public programs and send Discord alerts.
+
+Platforms (bbscope codes): h1 (HackerOne), bc (Bugcrowd), it (Intigriti),
+ywh (YesWeHack). Select one per invocation with --platform (default: h1).
 
 Usage:
-    python3 h1-program-monitor.py                          # Single check and notify
-    python3 h1-program-monitor.py --daemon                 # Run continuously (always-on)
-    python3 h1-program-monitor.py --daemon --interval 600  # Custom poll interval (seconds)
-    python3 h1-program-monitor.py --dry-run                # Check without sending webhooks
-    python3 h1-program-monitor.py --bounty-only            # BBPs only (skip VDPs)
-    python3 h1-program-monitor.py --wildcard-only          # Only wildcard-scope programs
-    python3 h1-program-monitor.py --reset                  # Clear state, re-seed next run
-    python3 h1-program-monitor.py --list [-v]              # Show tracked programs
-    python3 h1-program-monitor.py --stats                  # Counts and last check time
-    python3 h1-program-monitor.py --test-webhook           # Send a test message to Discord
-    python3 h1-program-monitor.py --webhook-url <url>      # Override webhook URL
+    python3 program-monitor.py --platform h1               # Single check and notify
+    python3 program-monitor.py --platform bc --daemon      # Run continuously (always-on)
+    python3 program-monitor.py --platform it --dry-run     # Check without sending webhooks
+    python3 program-monitor.py --platform ywh --bounty-only# BBPs only (skip VDPs)
+    python3 program-monitor.py --platform h1 --wildcard-only
+    python3 program-monitor.py --platform h1 --reset       # Clear state, re-seed next run
+    python3 program-monitor.py --platform h1 --list [-v]   # Show tracked programs
+    python3 program-monitor.py --platform h1 --stats       # Counts and last check time
+    python3 program-monitor.py --platform h1 --test-webhook
+    python3 program-monitor.py --platform h1 --webhook-url <url>
 
-Data source: BBScope API (aggregates H1 public directory).
-State: ~/.h1-monitor/state.json
-Logs:  ~/.h1-monitor/monitor.log (daemon mode)
-PID:   ~/.h1-monitor/pid (daemon mode)
-Webhook: --webhook-url flag > DISCORD_H1_MONITOR_WEBHOOK_URL env > .env file
+Data source: BBScope API (aggregates H1/Bugcrowd/Intigriti/YesWeHack directories).
+State: ~/.program-monitor/<platform>/state.json
+Logs:  ~/.program-monitor/<platform>/monitor.log (daemon mode)
+PID:   ~/.program-monitor/<platform>/pid (daemon mode)
+Webhook: --webhook-url flag > per-platform DISCORD_<PLATFORM>_MONITOR_WEBHOOK_URL env > .env file
 """
 
 from __future__ import annotations
@@ -39,11 +41,39 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
-STATE_DIR = Path.home() / ".h1-monitor"
+# Platform configuration: bbscope platform code -> metadata.
+# Each platform notifies its own Discord webhook secret.
+PLATFORMS: dict[str, dict[str, str]] = {
+    "h1":  {"label": "HackerOne",  "base_url": "https://hackerone.com",      "webhook_env": "DISCORD_H1_MONITOR_WEBHOOK_URL"},
+    "bc":  {"label": "Bugcrowd",   "base_url": "https://bugcrowd.com",       "webhook_env": "DISCORD_BC_MONITOR_WEBHOOK_URL"},
+    "it":  {"label": "Intigriti",  "base_url": "https://app.intigriti.com",  "webhook_env": "DISCORD_IT_MONITOR_WEBHOOK_URL"},
+    "ywh": {"label": "YesWeHack",  "base_url": "https://yeswehack.com",      "webhook_env": "DISCORD_YWH_MONITOR_WEBHOOK_URL"},
+}
+DEFAULT_PLATFORM = "h1"
+
+# These are rebound per-platform by set_platform() in main() before any use.
+PLATFORM = DEFAULT_PLATFORM
+STATE_DIR = Path.home() / ".program-monitor" / PLATFORM
 STATE_FILE = STATE_DIR / "state.json"
 LOCK_FILE = STATE_DIR / "monitor.lock"
 PID_FILE = STATE_DIR / "pid"
 LOG_FILE = STATE_DIR / "monitor.log"
+
+
+def set_platform(platform: str) -> None:
+    """Point global platform + state paths at the selected platform."""
+    global PLATFORM, STATE_DIR, STATE_FILE, LOCK_FILE, PID_FILE, LOG_FILE
+    PLATFORM = platform
+    STATE_DIR = Path.home() / ".program-monitor" / platform
+    STATE_FILE = STATE_DIR / "state.json"
+    LOCK_FILE = STATE_DIR / "monitor.lock"
+    PID_FILE = STATE_DIR / "pid"
+    LOG_FILE = STATE_DIR / "monitor.log"
+
+
+def platform_label() -> str:
+    return PLATFORMS[PLATFORM]["label"]
+
 
 BBSCOPE_API = "https://bbscope.com/api/v1"
 USER_AGENT = (
@@ -196,18 +226,18 @@ def request_json(url: str, retries: int = 4) -> Any:
 # ── BBScope API ───────────────────────────────────────────────────────────
 
 
-def fetch_h1_programs() -> list[dict[str, Any]]:
-    """Fetch all HackerOne public programs via BBScope."""
+def fetch_programs() -> list[dict[str, Any]]:
+    """Fetch all public programs for the selected platform via BBScope."""
     data = request_json(f"{BBSCOPE_API}/programs?format=json")
     programs = data.get("programs", [])
-    return [p for p in programs if p.get("platform") == "h1"]
+    return [p for p in programs if p.get("platform") == PLATFORM]
 
 
 def fetch_program_detail(handle: str) -> dict[str, Any] | None:
     """Fetch scope detail for a single program. Returns None on failure."""
     encoded = urllib.parse.quote(urllib.parse.unquote(handle), safe="")
     try:
-        return request_json(f"{BBSCOPE_API}/programs/h1/{encoded}")
+        return request_json(f"{BBSCOPE_API}/programs/{PLATFORM}/{encoded}")
     except Exception as exc:
         log.debug("failed to fetch detail for %s: %s", handle, exc)
         return None
@@ -281,19 +311,22 @@ def parse_env_file(path: Path) -> dict[str, str]:
 
 
 def resolve_webhook_url(args: argparse.Namespace) -> str | None:
-    """Resolve webhook URL: flag > env var > .env file."""
+    """Resolve the platform's webhook URL: flag > env var > .env file."""
     if args.webhook_url:
         return args.webhook_url
-    url = os.environ.get("DISCORD_H1_MONITOR_WEBHOOK_URL")
+    env_name = PLATFORMS[PLATFORM]["webhook_env"]
+    url = os.environ.get(env_name)
     if url:
         return url
-    # Fall back to .env in repo root
-    env_file = Path(__file__).resolve().parents[1].parent / ".env"
-    env_vars = parse_env_file(env_file)
-    return (
-        env_vars.get("DISCORD_H1_MONITOR_WEBHOOK_URL")
-        or env_vars.get("DISCORD_VULN_WEBHOOK_URL")
-    )
+    # Fall back to a .env beside the script or in a parent dir (local use)
+    for env_file in (
+        Path(__file__).resolve().parent / ".env",
+        Path(__file__).resolve().parents[1] / ".env",
+    ):
+        env_vars = parse_env_file(env_file)
+        if env_vars.get(env_name):
+            return env_vars[env_name]
+    return None
 
 
 # ── Discord webhook ──────────────────────────────────────────────────────
@@ -357,7 +390,7 @@ def send_discord_webhook(
     vdp = [p for p in new_programs if not p.get("is_bbp")]
 
     summary_embed = {
-        "title": "H1 New Programs Alert",
+        "title": f"{platform_label()} — New Programs Alert",
         "description": (
             f"**{len(new_programs)}** new program(s) detected\n"
             f"BBP: **{len(bbp)}** | VDP: **{len(vdp)}**"
@@ -371,7 +404,7 @@ def send_discord_webhook(
     for p in new_programs:
         is_bbp = p.get("is_bbp", False)
         handle = p.get("handle", "?")
-        url = p.get("url") or f"https://hackerone.com/{handle}"
+        url = p.get("url") or f"{PLATFORMS[PLATFORM]['base_url']}/{handle}"
         in_scope = p.get("in_scope_count", "?")
         out_scope = p.get("out_of_scope_count", "?")
         categories = p.get("categories") or []
@@ -477,14 +510,14 @@ def cmd_check(args: argparse.Namespace) -> int:
     seen_handles = state.get("seen_handles", {})
     seen_keys = set(seen_handles.keys())
 
-    log.info("fetching H1 programs from BBScope")
+    log.info("fetching %s programs from BBScope", platform_label())
     try:
-        programs = fetch_h1_programs()
+        programs = fetch_programs()
     except Exception as exc:
         log.error("failed to fetch programs: %s", exc)
         return 1
 
-    log.info("found %d public H1 programs", len(programs))
+    log.info("found %d public %s programs", len(programs), platform_label())
 
     # Guard against API returning empty/partial data
     if len(programs) < MIN_PROGRAM_THRESHOLD and seen_keys:
@@ -564,7 +597,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         else:
             webhook_ok = False
             log.error(
-                "no webhook URL — set DISCORD_H1_MONITOR_WEBHOOK_URL or use --webhook-url"
+                "no webhook URL — set %s or use --webhook-url",
+                PLATFORMS[PLATFORM]["webhook_env"],
             )
 
     # Merge state: if webhook failed, exclude new programs so they retry next cycle
@@ -723,11 +757,12 @@ def cmd_test_webhook(args: argparse.Namespace) -> int:
     webhook_url = resolve_webhook_url(args)
     if not webhook_url:
         log.error(
-            "no webhook URL — set DISCORD_H1_MONITOR_WEBHOOK_URL or use --webhook-url"
+            "no webhook URL — set %s or use --webhook-url",
+            PLATFORMS[PLATFORM]["webhook_env"],
         )
         return 1
     test_embed = {
-        "title": "H1 Monitor — Test",
+        "title": f"{platform_label()} Monitor — Test",
         "description": (
             "Webhook connectivity verified.\n"
             f"**Time:** {datetime.now(timezone.utc).isoformat()}\n"
@@ -774,12 +809,19 @@ def parse_args() -> argparse.Namespace:
         help="Only notify for programs with wildcard scope",
     )
     p.add_argument("--webhook-url", help="Discord webhook URL override")
+    p.add_argument(
+        "--platform",
+        choices=list(PLATFORMS),
+        default=DEFAULT_PLATFORM,
+        help=f"bbscope platform to monitor (default: {DEFAULT_PLATFORM})",
+    )
     p.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
     return p.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    set_platform(args.platform)
     setup_logging(daemon=args.daemon, verbose=args.verbose)
 
     if args.reset:
