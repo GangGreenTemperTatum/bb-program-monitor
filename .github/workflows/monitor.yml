@@ -16,8 +16,6 @@ name: program-monitor
 on:
   schedule:
     - cron: "0 * * * *"
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       dry_run:
